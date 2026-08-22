@@ -32,6 +32,59 @@ function extractRustReturnType(node: SyntaxNode, source: string): string | undef
   return last === 'Self' ? 'self' : last;
 }
 
+/**
+ * The name of the type an `impl` block implements on, or undefined when the
+ * block names no single type.
+ *
+ * Unwraps only the forms that resolve to one: a reference (`&'a Ty`), a
+ * parameterized type (`Empty<T>` → `Empty`, the constructor being what owns the
+ * methods), and a path (`net::TcpStream` → `TcpStream`). Slices, tuples,
+ * function pointers and trait objects are left undefined — they own methods of
+ * their own, and folding them into their element type would merge unrelated
+ * method sets.
+ *
+ * A blanket `impl<T> Tr for T` is also left undefined: `T` is the block's own
+ * parameter, not a type in the project, and every blanket impl would otherwise
+ * collect under one invented `T`.
+ */
+function implementingTypeName(implNode: SyntaxNode, source: string): string | undefined {
+  const declared = implTypeParameterNames(implNode, source);
+  let node = getChildByField(implNode, 'type') ?? undefined;
+  for (let depth = 0; node && depth < 8; depth++) {
+    switch (node.type) {
+      case 'type_identifier': {
+        const name = getNodeText(node, source);
+        return declared.has(name) ? undefined : name;
+      }
+      case 'reference_type':
+      case 'generic_type':
+        node = getChildByField(node, 'type') ?? undefined;
+        break;
+      case 'scoped_type_identifier':
+        node = getChildByField(node, 'name') ?? undefined;
+        break;
+      default:
+        return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** The names an `impl` block introduces itself — `impl<T: Clone, U>` → T, U. */
+function implTypeParameterNames(implNode: SyntaxNode, source: string): Set<string> {
+  const params = getChildByField(implNode, 'type_parameters');
+  const names = new Set<string>();
+  if (!params) return names;
+  for (const param of params.namedChildren) {
+    // `T`, `T: Clone`, `const N: usize`, `'a` — take the leading identifier and
+    // skip lifetimes, which can never name the implementing type.
+    const text = getNodeText(param, source).trim();
+    const m = text.match(/^(?:const\s+)?([A-Za-z_]\w*)/);
+    if (m && !text.startsWith("'")) names.add(m[1]!);
+  }
+  return names;
+}
+
 export const rustExtractor: LanguageExtractor = {
   // `function_signature_item` is a trait method DECLARATION (`fn render(&self);`,
   // no body). Extracting it makes a trait's method set first-class, which
@@ -88,32 +141,34 @@ export const rustExtractor: LanguageExtractor = {
     let parent = node.parent;
     while (parent) {
       if (parent.type === 'impl_item') {
-        // For `impl Type { ... }` — the type is a direct type_identifier child
-        // For `impl Trait for Type { ... }` — the type is the LAST type_identifier
-        // (the first is part of the trait path)
-        const children = parent.namedChildren;
-        // Find all direct type_identifier children (not nested in scoped paths)
-        const typeIdents = children.filter(
-          (c: SyntaxNode) => c.type === 'type_identifier'
+        // The grammar names the implementing type on the `type` field and the
+        // trait, when there is one, on `trait` — so read the field rather than
+        // guessing by position. The "last type_identifier child" rule below
+        // silently took the TRAIT whenever the implementing type carried
+        // parameters: in `impl<T> Stream for Empty<T>` the only bare
+        // type_identifier is `Stream`, because `Empty<T>` parses as a
+        // generic_type. Every method of such an impl was then qualified
+        // `Stream::poll_next` — colliding with the trait's own declaration and
+        // with every other parameterized impl of it — so the type's methods
+        // could not be found by type, and the dispatch synthesizer mistook the
+        // impl body for the declaration. A lifetime alone is enough to trigger
+        // it (`impl<'a> Iterator for Parents<'a>`), which is ordinary Rust.
+        const named = implementingTypeName(parent, source);
+        if (named) return named;
+        // Shapes that name no single type — `impl Tr for [T]`, `for (A, B)`,
+        // `for fn()`, `for dyn Other`, and a blanket `impl<T> Tr for T` — keep
+        // the previous behavior rather than inventing an owner: attaching them
+        // to the element or parameter name would merge a slice's or a tuple's
+        // implementation into that type's own method set. The block's own
+        // parameters are excluded so a blanket impl falls through to the trait
+        // instead of collecting under an invented `T`.
+        const declared = implTypeParameterNames(parent, source);
+        const typeIdents = parent.namedChildren.filter(
+          (c: SyntaxNode) =>
+            c.type === 'type_identifier' && !declared.has(getNodeText(c, source))
         );
-        if (typeIdents.length > 0) {
-          // Last type_identifier is always the implementing type
-          const typeNode = typeIdents[typeIdents.length - 1]!;
-          return source.substring(typeNode.startIndex, typeNode.endIndex);
-        }
-        // Handle generic types: impl<T> MyStruct<T> { ... }
-        const genericType = children.find(
-          (c: SyntaxNode) => c.type === 'generic_type'
-        );
-        if (genericType) {
-          const innerType = genericType.namedChildren.find(
-            (c: SyntaxNode) => c.type === 'type_identifier'
-          );
-          if (innerType) {
-            return source.substring(innerType.startIndex, innerType.endIndex);
-          }
-        }
-        return undefined;
+        const fallback = typeIdents[typeIdents.length - 1];
+        return fallback ? getNodeText(fallback, source) : undefined;
       }
       parent = parent.parent;
     }

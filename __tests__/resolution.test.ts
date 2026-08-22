@@ -2858,6 +2858,88 @@ func (mx *Mux) dispatch() {
     }, 30000);
   });
 
+  describe('Rust parameterized impls (#1588)', () => {
+    // Methods of an `impl` carrying parameters used to be qualified by the
+    // TRAIT, so they collided with the trait's own declaration. Dispatch
+    // synthesis, which walks from a trait's declaration to its implementations,
+    // then mistook such an impl body for the declaration and gave it a call
+    // edge to a sibling implementation — an edge the body, here `{ 2 }`, plainly
+    // does not contain. It also left the type's methods unreachable by type.
+    it('a parameterized impl is addressable by its type and gains no synthesized calls', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-1588-'));
+      try {
+        fs.writeFileSync(
+          path.join(tmpDir, 'Cargo.toml'),
+          '[package]\nname = "repro"\nversion = "0.1.0"\nedition = "2021"\n'
+        );
+        fs.mkdirSync(path.join(tmpDir, 'src'));
+        fs.writeFileSync(
+          path.join(tmpDir, 'src', 'lib.rs'),
+          `pub trait Source {
+    fn read(&self) -> usize;
+}
+
+pub struct Plain {
+    pub n: usize,
+}
+
+impl Source for Plain {
+    fn read(&self) -> usize {
+        1
+    }
+}
+
+pub struct Generic<T> {
+    pub item: T,
+}
+
+impl<T> Source for Generic<T> {
+    fn read(&self) -> usize {
+        2
+    }
+}
+
+pub struct UsesGeneric {
+    pub src: Generic<u8>,
+}
+
+impl UsesGeneric {
+    pub fn go(&self) -> usize {
+        self.src.read()
+    }
+}
+`
+        );
+
+        const cg = CodeGraph.initSync(tmpDir);
+        await cg.indexAll();
+
+        const generic = (await cg.searchNodes('read', { limit: 10 })).find(
+          (r) => r.node.kind === 'method' && r.node.qualifiedName === 'Generic::read'
+        );
+        expect(generic).toBeDefined();
+
+        // Its body is `{ 2 }` — it calls nothing, least of all a sibling impl.
+        expect(await cg.getCallees(generic!.node.id)).toHaveLength(0);
+
+        // The trait's declaration keeps its own name, and reaches both impls.
+        const decl = (await cg.searchNodes('read', { limit: 10 })).find(
+          (r) =>
+            r.node.kind === 'method' &&
+            r.node.qualifiedName === 'Source::read' &&
+            r.node.id !== generic!.node.id
+        );
+        expect(decl).toBeDefined();
+        const dispatched = (await cg.getCallees(decl!.node.id)).map((c) => c.node.qualifiedName);
+        expect(dispatched).toContain('Plain::read');
+        expect(dispatched).toContain('Generic::read');
+        cg.close();
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }, 30000);
+  });
+
   describe('Imported singleton instance-method calls (#1292)', () => {
     // `reproStore.notifyJoinGuildStatus()` after `import { reproStore }` used
     // to emit its calls edge to the CONSTANT (resolvedBy:'import'), while the

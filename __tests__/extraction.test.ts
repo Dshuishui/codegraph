@@ -1131,6 +1131,115 @@ impl Cache for MyCache {
     expect(implRef?.fromNodeId).toBe(myCacheNode?.id);
   });
 
+  // An `impl` that carries parameters used to qualify its methods by the TRAIT:
+  // the implementing type parses as a generic_type, so the only bare
+  // type_identifier left was the trait's. Those methods were then unreachable
+  // by their own type and collided with the trait's declaration — and with
+  // every other parameterized impl of it. A lifetime alone is enough to trigger
+  // it, which is ordinary Rust.
+  it('qualifies methods of a parameterized impl by the implementing type, not the trait', () => {
+    const code = `
+pub trait Source {
+    fn read(&self) -> usize;
+}
+
+pub struct Plain {
+    pub n: usize,
+}
+
+impl Source for Plain {
+    fn read(&self) -> usize { 1 }
+}
+
+pub struct Generic<T> {
+    pub item: T,
+}
+
+impl<T> Source for Generic<T> {
+    fn read(&self) -> usize { 2 }
+}
+
+pub struct Borrowed<'a> {
+    pub item: &'a str,
+}
+
+impl<'a> Source for Borrowed<'a> {
+    fn read(&self) -> usize { 3 }
+}
+
+impl<T> Generic<T> {
+    pub fn own(&self) -> usize { 4 }
+}
+`;
+    const result = extractFromSource('lib.rs', code);
+    const qualified = result.nodes
+      .filter((n) => n.kind === 'method')
+      .map((n) => n.qualifiedName);
+
+    // Every implementation answers with its own type, generic or not.
+    expect(qualified).toContain('Plain::read');
+    expect(qualified).toContain('Generic::read');
+    expect(qualified).toContain('Borrowed::read');
+    // An inherent parameterized impl keeps working.
+    expect(qualified).toContain('Generic::own');
+    // Only the trait's own declaration carries the trait's name — the three
+    // implementations must not crowd into it.
+    expect(qualified.filter((q) => q === 'Source::read')).toHaveLength(1);
+  });
+
+  // Only the impl targets that name one type are followed. A slice, a tuple, a
+  // function pointer and a trait object each own their own method set, and a
+  // blanket impl's target is the block's own parameter — folding any of them
+  // into an element or parameter name would merge unrelated methods, so those
+  // keep naming the trait.
+  it('follows impl targets that name a type and leaves the rest on the trait', () => {
+    const code = `
+pub trait Tr {
+    fn by_ref(&self) -> usize { 0 }
+    fn by_nested(&self) -> usize { 0 }
+    fn by_path(&self) -> usize { 0 }
+    fn on_slice(&self) -> usize { 0 }
+    fn on_tuple(&self) -> usize { 0 }
+    fn on_fn_ptr(&self) -> usize { 0 }
+    fn on_dyn(&self) -> usize { 0 }
+    fn blanket(&self) -> usize { 0 }
+}
+
+pub struct Ty { pub n: usize }
+pub struct Wrap<T> { pub t: T }
+pub mod net { pub struct Sock { pub fd: usize } }
+
+impl<'a> Tr for &'a Ty { fn by_ref(&self) -> usize { 1 } }
+impl<T> Tr for Wrap<Wrap<T>> { fn by_nested(&self) -> usize { 2 } }
+impl Tr for net::Sock { fn by_path(&self) -> usize { 3 } }
+
+impl Tr for [Ty] { fn on_slice(&self) -> usize { 4 } }
+impl Tr for (Ty, Ty) { fn on_tuple(&self) -> usize { 5 } }
+impl Tr for fn() -> usize { fn on_fn_ptr(&self) -> usize { 6 } }
+impl Tr for dyn Send { fn on_dyn(&self) -> usize { 7 } }
+impl<T: Clone> Tr for T { fn blanket(&self) -> usize { 8 } }
+`;
+    const result = extractFromSource('lib.rs', code);
+    const owners = new Map(
+      result.nodes
+        .filter((n) => n.kind === 'method' && n.qualifiedName?.includes('::'))
+        .map((n) => [n.name, n.qualifiedName!.split('::')[0]!])
+    );
+
+    // A reference, a nested parameterized type and a path all name a type.
+    expect(owners.get('by_ref')).toBe('Ty');
+    expect(owners.get('by_nested')).toBe('Wrap');
+    expect(owners.get('by_path')).toBe('Sock');
+
+    // The rest stay on the trait rather than borrowing a name that is not theirs.
+    for (const name of ['on_slice', 'on_tuple', 'on_fn_ptr', 'on_dyn', 'blanket']) {
+      expect(owners.get(name)).toBe('Tr');
+    }
+    // In particular a blanket impl must not invent a type named after the
+    // block's own parameter.
+    expect([...owners.values()]).not.toContain('T');
+  });
+
   it('should extract trait supertraits as extends references', () => {
     const code = `
 pub trait Display {}
